@@ -3,6 +3,7 @@ import { DsqlSigner } from '@aws-sdk/dsql-signer';
 import { decryptAesGcm } from './crypto.ts';
 import { env } from './env.ts';
 import type { PaymentStatus } from './matching.ts';
+import type { NewPlan } from './plans.ts';
 
 function dsqlConnection() {
 	const { endpoint, region, user } = env.dsql;
@@ -156,6 +157,37 @@ export async function saveSaleCheck(saleId: string, update: SaleUpdate): Promise
 			"evo_sold_at" = ${update.evoSoldAt?.toISOString() ?? null}::timestamptz
 		WHERE "id" = ${saleId}
 	`);
+}
+
+/** Rótulos de todos os planos (ativos ou não): um plano desativado no tracker não volta sozinho. */
+export async function loadPlanLabels(): Promise<string[]> {
+	const rows = await sql<Array<{ label: string }>>`
+		SELECT "label" FROM "gym-conversion-tracker"."outcome_types" WHERE "kind" = 'SALE'
+	`;
+	return rows.map((row) => row.label);
+}
+
+/** Mesmo insert de `POST /api/admin/outcome-types/sync` do back, com auditoria sem usuário. */
+export async function insertPlan(plan: NewPlan): Promise<string> {
+	const key = `sale_${crypto.randomUUID().replaceAll('-', '').toLowerCase()}`;
+	const [row] = await withConflictRetry(() => sql<Array<{ id: string }>>`
+		INSERT INTO "gym-conversion-tracker"."outcome_types"
+			("key", "label", "kind", "current_value_cents", "requires_manual_value", "active")
+		VALUES (${key}, ${plan.label}, 'SALE', ${plan.valueCents}, false, true)
+		RETURNING "id"
+	`);
+	if (!row) throw new Error(`Falha ao criar o plano "${plan.label}".`);
+	const payload = JSON.stringify({
+		source: 'evo-payment-checker',
+		idContrato: plan.idContrato,
+		label: plan.contrato,
+		valueCents: plan.valueCents
+	});
+	await withConflictRetry(() => sql`
+		INSERT INTO "gym-conversion-tracker"."audit_logs" ("actor_user_id", "action", "entity_type", "entity_id", "ip", "payload")
+		VALUES (NULL, 'outcome_type.create', 'outcome_type', ${row.id}, NULL, ${payload}::jsonb)
+	`).catch((error) => console.warn('[plans] auditoria do plano novo falhou:', error));
+	return row.id;
 }
 
 export type RunStatus = 'OK' | 'PARTIAL' | 'FAILED';

@@ -5,6 +5,7 @@
 	"scripts": {
 		"start": "bun src/check.ts",
 		"dry-run": "bun src/check.ts --dry-run",
+		"plans": "bun src/check.ts --plans-only",
 		"typecheck": "tsc --noEmit",
 		"test": "bun test"
 	},

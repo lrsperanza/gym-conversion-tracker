@@ -12,6 +12,8 @@ Contexto do monorepo: [`../gym-conversion-tracker-workspace/AGENTS.md`](../gym-c
 | `bun run dry-run` | Mesma conferência, só imprime as decisões |
 | `bun src/check.ts --include-today --dry-run` | Teste local: inclui vendas de hoje (o Chrome abre com janela) |
 | `bun src/check.ts --sale <uuid>` | Confere uma venda específica |
+| `bun run plans` (`--plans-only [--dry-run]`) | Só traz os planos novos do EVO para o tracker |
+| `--no-plans` | Roda a conferência sem sincronizar planos |
 | `bun run typecheck` / `bun test` | `tsc --noEmit` / testes de `src/matching.ts` |
 | `.\deploy.ps1 [-RunNow] [-SkipBuild]` | Build + push + Cloud Run Job + Cloud Scheduler |
 | `.\ship.ps1` (ou duplo clique em `ship-local.cmd` / `ship-job.cmd`) | Migration + deploy back/front + dry-run local + job; log em `logs/` |
@@ -43,6 +45,10 @@ Seleção a cada rodada: `A_CONFERIR` criadas antes de hoje (fuso da academia) +
 Cada execução (fora dry-run e `--sale`) grava uma linha em `payment_check_runs` (migration `back/drizzle/0013_payment_check_runs.sql`): `RUNNING` → `OK` / `PARTIAL` (vendas com erro) / `FAILED` (login ou falha geral), com contagens, `login_method` (`api`/`tela`) e `message`. O dashboard lê isso em `sync` do `/api/dashboard/summary` e mostra um alerta vermelho quando a última execução falhou, quando não há sucesso há mais de 27 h ou quando existem vendas "A conferir" lançadas antes de hoje — esse último sinal funciona mesmo se o job nem rodar.
 
 Falha de login numa unidade não mexe nas vendas dela (voltam no dia seguinte) e o processo sai com código 1, o que marca a execução como falha no Cloud Run. Erro numa venda isolada também mantém o status.
+
+## Planos novos do EVO
+
+Toda rodada (fora `--sale`), na primeira sessão logada, lê os contratos vendáveis com `GET /api/v1/venda/preparacao?idCliente=2119153&idProspect=0&vendaMultifilial=false` (a mesma lista do select "Contratos" da nova venda; a rota exige um cliente, mas a lista não depende dele) e cria em `outcome_types` os que ainda não existem. Mesma regra do botão "Atualizar planos" do atendimento (`back/src/domain/planLabel.ts`, copiada em `src/plans.ts`): rótulo `NOME · R$ valor`, valor dobrado nos recorrentes. A comparação é **pelo nome** (sem o sufixo de valor, incluindo planos desativados): o `valorContrato` da API às vezes difere do valor que a tela mostrava na importação manual (promoções de 1ª mensalidade). Cada plano novo grava `outcome_type.create` em `audit_logs` com `source: evo-payment-checker`. Falha aqui só vira aviso em `payment_check_runs.message`; não muda o status da rodada. Sem vendas para conferir, o job ainda loga para buscar os planos.
 
 ## Permissões do usuário EVO
 

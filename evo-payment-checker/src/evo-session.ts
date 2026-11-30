@@ -18,6 +18,18 @@ const API_HEADERS = ['authorization', 'dns', 'filial', 'chaveidfilial', 'chaveid
 const HEADER_WAIT_MS = 20_000;
 const DEFAULT_API_ORIGIN = 'https://evo-abc-api.w12app.com.br';
 const API_PAUSE_MS = 250;
+/** Cliente da URL de nova venda do `evo-puppeteer` (NOVA_VENDA_PATH); só serve para abrir a preparação da venda. */
+const SALE_PREP_CLIENT_ID = 2119153;
+
+/** Contrato como vem em `venda/preparacao` (só os campos usados). */
+export type EvoContrato = {
+	idContrato: number;
+	dsContrato: string;
+	valorContrato: number | null;
+	flInativo?: boolean;
+	tipoContrato?: number;
+	[key: string]: unknown;
+};
 
 export function resolveChromePath(): string {
 	const candidates = [
@@ -352,6 +364,21 @@ export class EvoSession {
 			throw new Error(`EVO ${method} ${path} → ${result.status}: ${result.text.slice(0, 300)}`);
 		}
 		return JSON.parse(result.text) as T;
+	}
+
+	/**
+	 * Contratos vendáveis na unidade — a mesma lista do select "Contratos" da tela
+	 * de nova venda (`GET /api/v1/venda/preparacao`). A rota exige um cliente; a
+	 * lista não depende dele, então usamos o cliente fixo da tela de nova venda.
+	 */
+	async saleContracts(): Promise<EvoContrato[]> {
+		const params = new URLSearchParams({
+			idCliente: String(SALE_PREP_CLIENT_ID),
+			idProspect: '0',
+			vendaMultifilial: 'false'
+		});
+		const data = await this.request<{ contratos?: EvoContrato[] }>('GET', `/api/v1/venda/preparacao?${params}`);
+		return data.contratos ?? [];
 	}
 
 	/** Mesma busca da barra do topo do EVO: aceita nome, CPF, e-mail ou ID. */
