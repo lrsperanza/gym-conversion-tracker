@@ -3,6 +3,7 @@ import { DsqlSigner } from '@aws-sdk/dsql-signer';
 import { decryptAesGcm } from './crypto.ts';
 import { env } from './env.ts';
 import type { PaymentStatus } from './matching.ts';
+import type { NewPlan } from './plans.ts';
 
 function dsqlConnection() {
 	const { endpoint, region, user } = env.dsql;
@@ -156,6 +157,89 @@ export async function saveSaleCheck(saleId: string, update: SaleUpdate): Promise
 			"evo_sold_at" = ${update.evoSoldAt?.toISOString() ?? null}::timestamptz
 		WHERE "id" = ${saleId}
 	`);
+}
+
+/** Rótulos de todos os planos (ativos ou não): um plano desativado no tracker não volta sozinho. */
+export async function loadPlanLabels(): Promise<string[]> {
+	const rows = await sql<Array<{ label: string }>>`
+		SELECT "label" FROM "gym-conversion-tracker"."outcome_types" WHERE "kind" = 'SALE'
+	`;
+	return rows.map((row) => row.label);
+}
+
+/** Mesmo insert de `POST /api/admin/outcome-types/sync` do back, com auditoria sem usuário. */
+export async function insertPlan(plan: NewPlan): Promise<string> {
+	const key = `sale_${crypto.randomUUID().replaceAll('-', '').toLowerCase()}`;
+	const [row] = await withConflictRetry(() => sql<Array<{ id: string }>>`
+		INSERT INTO "gym-conversion-tracker"."outcome_types"
+			("key", "label", "kind", "current_value_cents", "requires_manual_value", "active")
+		VALUES (${key}, ${plan.label}, 'SALE', ${plan.valueCents}, false, true)
+		RETURNING "id"
+	`);
+	if (!row) throw new Error(`Falha ao criar o plano "${plan.label}".`);
+	const payload = JSON.stringify({
+		source: 'evo-payment-checker',
+		idContrato: plan.idContrato,
+		label: plan.contrato,
+		valueCents: plan.valueCents
+	});
+	await withConflictRetry(() => sql`
+		INSERT INTO "gym-conversion-tracker"."audit_logs" ("actor_user_id", "action", "entity_type", "entity_id", "ip", "payload")
+		VALUES (NULL, 'outcome_type.create', 'outcome_type', ${row.id}, NULL, ${payload}::jsonb)
+	`).catch((error) => console.warn('[plans] auditoria do plano novo falhou:', error));
+	return row.id;
+}
+
+export type RunStatus = 'OK' | 'PARTIAL' | 'FAILED';
+
+export type RunResult = {
+	status: RunStatus;
+	salesToCheck: number;
+	paid: number;
+	pending: number;
+	notPaid: number;
+	errors: number;
+	failedUnits: number;
+	loginMethod: string | null;
+	message: string | null;
+};
+
+/**
+ * Registra o início da execução em `payment_check_runs` (lido pelo dashboard).
+ * Falhar aqui não pode impedir a conferência: devolve null e segue.
+ */
+export async function startRun(): Promise<string | null> {
+	try {
+		const [row] = await withConflictRetry(() => sql<Array<{ id: string }>>`
+			INSERT INTO "gym-conversion-tracker"."payment_check_runs" ("status") VALUES ('RUNNING') RETURNING "id"
+		`);
+		return row?.id ?? null;
+	} catch (error) {
+		console.warn('[check] não foi possível registrar o início da execução:', error);
+		return null;
+	}
+}
+
+export async function finishRun(runId: string | null, result: RunResult): Promise<void> {
+	if (!runId) return;
+	try {
+		await withConflictRetry(() => sql`
+			UPDATE "gym-conversion-tracker"."payment_check_runs"
+			SET "finished_at" = now(),
+				"status" = ${result.status},
+				"sales_to_check" = ${result.salesToCheck},
+				"paid" = ${result.paid},
+				"pending" = ${result.pending},
+				"not_paid" = ${result.notPaid},
+				"errors" = ${result.errors},
+				"failed_units" = ${result.failedUnits},
+				"login_method" = ${result.loginMethod},
+				"message" = ${result.message?.slice(0, 2000) ?? null}
+			WHERE "id" = ${runId}
+		`);
+	} catch (error) {
+		console.warn('[check] não foi possível registrar o fim da execução:', error);
+	}
 }
 
 export async function closeDb(): Promise<void> {

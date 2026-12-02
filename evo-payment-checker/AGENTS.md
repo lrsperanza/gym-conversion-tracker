@@ -12,6 +12,8 @@ Contexto do monorepo: [`../gym-conversion-tracker-workspace/AGENTS.md`](../gym-c
 | `bun run dry-run` | Mesma conferência, só imprime as decisões |
 | `bun src/check.ts --include-today --dry-run` | Teste local: inclui vendas de hoje (o Chrome abre com janela) |
 | `bun src/check.ts --sale <uuid>` | Confere uma venda específica |
+| `bun run plans` (`--plans-only [--dry-run]`) | Só traz os planos novos do EVO para o tracker |
+| `--no-plans` | Roda a conferência sem sincronizar planos |
 | `bun run typecheck` / `bun test` | `tsc --noEmit` / testes de `src/matching.ts` |
 | `.\deploy.ps1 [-RunNow] [-SkipBuild]` | Build + push + Cloud Run Job + Cloud Scheduler |
 | `.\ship.ps1` (ou duplo clique em `ship-local.cmd` / `ship-job.cmd`) | Migration + deploy back/front + dry-run local + job; log em `logs/` |
@@ -32,7 +34,7 @@ Seleção a cada rodada: `A_CONFERIR` criadas antes de hoje (fuso da academia) +
 ## Fluxo
 
 1. Lê as credenciais EVO do usuário `EVO_CHECKER_USER_EMAIL` (default `lrsperanza@gmail.com`; hoje é o login EVO `ericles-carvalho@hotmail.com` + 2FA), decifradas com `EVO_CRED_KEY` — mesmas colunas que o back usa em `users`.
-2. Agrupa as vendas por `academies.evo_unit_name`. Para cada unidade abre um contexto anônimo do Chromium e faz login com `garantirSessao` do `evo-puppeteer` (usuário, senha, TOTP, modal de unidade). Logins seguidos esperam a próxima janela de 30s do TOTP.
+2. Agrupa as vendas por `academies.evo_unit_name`. Para cada unidade abre um contexto anônimo do Chromium e faz login **pela API do EVO**, de dentro da página de login (passa pelo Cloudflare e pelo CORS como o SPA): `POST /api/v1/auth/login` com `etapaAtual: 1` (usuário/senha → `chaveOTP`) e depois `etapaAtual: 3` com `codigoDuploFator` (TOTP) → `tokenAcesso` + `usuario` (`idFilial`, `idFilialCripto`, `idW12Cripto`, `idW12`, `tokenEvo3`). Não depende de seletor nem de layout. Se a API mudar, cai no login pela tela (`garantirSessao` do `evo-puppeteer`: usuário, senha, TOTP, modal de unidade). Desde nov/2026 o link direto sem sessão mostra só a casca do SPA; o `evo-puppeteer` abre `AUTH_URL` nesse caso. Logins seguidos esperam a próxima janela de 30s do TOTP.
 3. Captura os headers que o SPA manda para `evo-abc-api.w12app.com.br` (`Authorization`, `DNS`, `Filial`, `chaveIdFilial`, `chaveIdW12`, `idW12`) e chama a API **de dentro da página** (`page.evaluate(fetch)`):
    - `GET /api/v1/clientes/basicos?pesquisa=…` — mesma busca da barra do topo; aceita CPF, e-mail, nome ou ID. **Não acha por telefone.**
    - `POST evo3.w12app.com.br/Gerencial/Vendas/listarVendas` — grid do relatório Gerencial › Vendas (tipo Contrato, período da venda mais antiga até hoje). Uma chamada por unidade; traz `ID_COMPRADOR`, `NOME_COMPRADOR`/`APELIDO`, `NOME_FUNCIONARIO_VENDA` ("colaborador venda"), `VALOR_VENDA`, `FORMA_PAGAMENTO`. Exige abrir a tela via iframe SSO do EVO 5 (`LogarEvo3?TokenEvo3=…`) e mandar o `__RequestVerificationToken` da página.
@@ -40,7 +42,13 @@ Seleção a cada rodada: `A_CONFERIR` criadas antes de hoje (fuso da academia) +
 4. `src/matching.ts` decide (puro, testado): CPF → e-mail → relatório Gerencial › Vendas (`reportCandidates`: nome completo do lead dentro de `NOME_COMPRADOR + APELIDO`, ou só o primeiro nome com o mesmo colaborador da venda no mesmo dia) → nome (todos os tokens do nome do lead no nome do EVO; nome de um token só exige telefone; telefone desempata homônimos). Venda EVO aceita de `PAYMENT_LOOKBACK_DAYS` (20 — renovações chegam a ser lançadas no tracker 2 semanas depois; menor que o ciclo mensal de 30 dias) antes até `PAYMENT_FORWARD_DAYS` (7) depois do lançamento — depois disso já é outra compra (renovação); escolhe a paga mais próxima da data. Cada `idVenda` do EVO confirma no máximo uma venda do tracker (índice único `sales_evo_sale_id_idx`).
 5. Grava `payment_status`, `payment_checked_at`, `payment_check_count`, `payment_check_note` (motivo legível, mostrado no tooltip do dashboard), `evo_client_id`, `evo_sale_id`, `evo_paid_cents`, `evo_sold_at` (`dtVenda` da venda do EVO; o dashboard soma receita por essa data — migration `back/drizzle/0011_sale_evo_sold_at.sql`, com backfill pela nota).
 
+Cada execução (fora dry-run e `--sale`) grava uma linha em `payment_check_runs` (migration `back/drizzle/0013_payment_check_runs.sql`): `RUNNING` → `OK` / `PARTIAL` (vendas com erro) / `FAILED` (login ou falha geral), com contagens, `login_method` (`api`/`tela`) e `message`. O dashboard lê isso em `sync` do `/api/dashboard/summary` e mostra um alerta vermelho quando a última execução falhou, quando não há sucesso há mais de 27 h ou quando existem vendas "A conferir" lançadas antes de hoje — esse último sinal funciona mesmo se o job nem rodar.
+
 Falha de login numa unidade não mexe nas vendas dela (voltam no dia seguinte) e o processo sai com código 1, o que marca a execução como falha no Cloud Run. Erro numa venda isolada também mantém o status.
+
+## Planos novos do EVO
+
+Toda rodada (fora `--sale`), na primeira sessão logada, lê os contratos vendáveis com `GET /api/v1/venda/preparacao?idCliente=2119153&idProspect=0&vendaMultifilial=false` (a mesma lista do select "Contratos" da nova venda; a rota exige um cliente, mas a lista não depende dele) e cria em `outcome_types` os que ainda não existem. Mesma regra do botão "Atualizar planos" do atendimento (`back/src/domain/planLabel.ts`, copiada em `src/plans.ts`): rótulo `NOME · R$ valor`, valor dobrado nos recorrentes. A comparação é **pelo nome** (sem o sufixo de valor, incluindo planos desativados): o `valorContrato` da API às vezes difere do valor que a tela mostrava na importação manual (promoções de 1ª mensalidade). Cada plano novo grava `outcome_type.create` em `audit_logs` com `source: evo-payment-checker`. Falha aqui só vira aviso em `payment_check_runs.message`; não muda o status da rodada. Sem vendas para conferir, o job ainda loga para buscar os planos.
 
 ## Permissões do usuário EVO
 
